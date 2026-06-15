@@ -1,0 +1,31 @@
+# Terraform
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars
+!*.tfvars.example
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+.pytest_cache/
+dist/
+build/
+
+# Node
+node_modules/
+frontend/build/
+
+# Secrets
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/

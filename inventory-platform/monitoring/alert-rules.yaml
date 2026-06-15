@@ -1,0 +1,56 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: inventory-alerts
+  namespace: inventory-prod
+  labels:
+    app: kube-prometheus-stack
+spec:
+  groups:
+    - name: inventory.critical
+      rules:
+        - alert: PodDown
+          expr: up{namespace="inventory-prod"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pod {{ $labels.pod }} is DOWN"
+
+        - alert: PodCrashLooping
+          expr: rate(kube_pod_container_status_restarts_total{namespace="inventory-prod"}[15m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Pod {{ $labels.pod }} is crash looping"
+
+    - name: inventory.warning
+      rules:
+        - alert: HighCPU
+          expr: rate(container_cpu_usage_seconds_total{namespace="inventory-prod"}[5m]) > 0.8
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High CPU on {{ $labels.pod }}"
+
+        - alert: HighMemory
+          expr: |
+            container_memory_usage_bytes{namespace="inventory-prod"} /
+            container_spec_memory_limit_bytes{namespace="inventory-prod"} > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High Memory on {{ $labels.pod }}"
+
+        - alert: HighErrorRate
+          expr: |
+            rate(http_requests_total{namespace="inventory-prod",status=~"5.."}[5m]) /
+            rate(http_requests_total{namespace="inventory-prod"}[5m]) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High error rate on {{ $labels.service }}"

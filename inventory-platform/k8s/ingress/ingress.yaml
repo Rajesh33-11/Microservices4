@@ -1,0 +1,46 @@
+---
+# ALB Ingress — Internal VPN users కోసం
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: inventory-ingress
+  namespace: inventory-prod
+  annotations:
+    kubernetes.io/ingress.class:                    alb
+    alb.ingress.kubernetes.io/scheme:               internal
+    alb.ingress.kubernetes.io/target-type:          ip
+    alb.ingress.kubernetes.io/healthcheck-path:     /health
+    alb.ingress.kubernetes.io/listen-ports:         '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/load-balancer-name:   inventory-prod-alb
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /api/inventory
+            pathType: Prefix
+            backend:
+              service:
+                name: inventory-service
+                port:
+                  number: 8000
+          - path: /api/orders
+            pathType: Prefix
+            backend:
+              service:
+                name: order-service
+                port:
+                  number: 8000
+          - path: /api/users
+            pathType: Prefix
+            backend:
+              service:
+                name: user-service
+                port:
+                  number: 8000
+          - path: /api/notify
+            pathType: Prefix
+            backend:
+              service:
+                name: notification-service
+                port:
+                  number: 8000

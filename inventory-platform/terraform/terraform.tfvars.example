@@ -1,0 +1,6 @@
+# cp terraform.tfvars.example terraform.tfvars  చేసి values fill చేయండి
+aws_region   = "ap-south-1"
+environment  = "prod"
+cluster_name = "inventory-prod"
+db_username  = "inventoryadmin"
+db_password  = "CHANGE-THIS-STRONG-PASSWORD-2024!"

@@ -1,0 +1,215 @@
+/*
+  Jenkins CI Pipeline — Inventory Platform
+  Trigger: GitHub push to main branch
+  Steps: Checkout → Test → Docker Build → ECR Push → Update K8s Manifest → ArgoCD deploys
+*/
+
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION     = 'ap-south-1'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        ECR_REGISTRY   = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        GIT_REPO       = 'https://github.com/YOUR_ORG/inventory-platform.git'
+        IMAGE_TAG      = "${env.GIT_COMMIT[0..6]}-${env.BUILD_NUMBER}"
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        choice(
+            name: 'SERVICE',
+            choices: ['inventory-service', 'order-service', 'user-service', 'notification-service', 'all'],
+            description: 'Which service to build and deploy?'
+        )
+    }
+
+    stages {
+
+        // ── Stage 1: Checkout ─────────────────────────────────
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_MSG = sh(script: 'git log -1 --pretty=%B', returnStdout: true).trim()
+                    echo "📦 Building: ${params.SERVICE}  Tag: ${IMAGE_TAG}"
+                    echo "💬 Commit: ${env.GIT_MSG}"
+                }
+            }
+        }
+
+        // ── Stage 2: Run Tests ────────────────────────────────
+        stage('Test') {
+            steps {
+                script {
+                    def services = params.SERVICE == 'all'
+                        ? ['inventory-service','order-service','user-service','notification-service']
+                        : [params.SERVICE]
+
+                    for (svc in services) {
+                        echo "🧪 Testing: ${svc}"
+                        dir("microservices/${svc}") {
+                            sh """
+                                python3 -m venv venv
+                                . venv/bin/activate
+                                pip install -r requirements.txt --quiet
+                                pip install pytest pytest-asyncio --quiet
+                                pytest tests/ -v --junitxml=test-results.xml -q
+                            """
+                        }
+                    }
+                }
+            }
+            post {
+                always {
+                    // Test results publish
+                    script {
+                        def services = params.SERVICE == 'all'
+                            ? ['inventory-service','order-service','user-service','notification-service']
+                            : [params.SERVICE]
+                        for (svc in services) {
+                            junit "microservices/${svc}/test-results.xml"
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 3: Docker Build ─────────────────────────────
+        stage('Docker Build') {
+            steps {
+                script {
+                    def services = params.SERVICE == 'all'
+                        ? ['inventory-service','order-service','user-service','notification-service']
+                        : [params.SERVICE]
+
+                    for (svc in services) {
+                        echo "🐳 Building Docker image: ${svc}:${IMAGE_TAG}"
+                        dir("microservices/${svc}") {
+                            sh """
+                                docker build \
+                                    --tag ${svc}:${IMAGE_TAG} \
+                                    --tag ${svc}:latest \
+                                    --build-arg BUILD_DATE=\$(date -u +'%Y-%m-%dT%H:%M:%SZ') \
+                                    --build-arg GIT_COMMIT=${env.GIT_COMMIT} \
+                                    .
+                            """
+                        }
+                        echo "✅ Docker build done: ${svc}:${IMAGE_TAG}"
+                    }
+                }
+            }
+        }
+
+        // ── Stage 4: Push to ECR ──────────────────────────────
+        stage('Push to ECR') {
+            steps {
+                withAWS(credentials: 'aws-credentials', region: AWS_REGION) {
+                    script {
+                        // ECR Login
+                        sh """
+                            aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                        """
+
+                        def services = params.SERVICE == 'all'
+                            ? ['inventory-service','order-service','user-service','notification-service']
+                            : [params.SERVICE]
+
+                        for (svc in services) {
+                            sh """
+                                docker tag ${svc}:${IMAGE_TAG} ${ECR_REGISTRY}/${svc}:${IMAGE_TAG}
+                                docker tag ${svc}:${IMAGE_TAG} ${ECR_REGISTRY}/${svc}:latest
+                                docker push ${ECR_REGISTRY}/${svc}:${IMAGE_TAG}
+                                docker push ${ECR_REGISTRY}/${svc}:latest
+                            """
+                            echo "✅ ECR push done: ${ECR_REGISTRY}/${svc}:${IMAGE_TAG}"
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Stage 5: Update K8s Manifest (ArgoCD trigger) ─────
+        stage('Update K8s Manifest') {
+            steps {
+                withCredentials([gitUsernamePassword(credentialsId: 'github-creds', gitToolName: 'Default')]) {
+                    script {
+                        def services = params.SERVICE == 'all'
+                            ? ['inventory-service','order-service','user-service','notification-service']
+                            : [params.SERVICE]
+
+                        sh "git config user.email 'jenkins@company.com'"
+                        sh "git config user.name 'Jenkins CI'"
+
+                        for (svc in services) {
+                            // deployment.yaml లో image tag update చేయడం
+                            sh """
+                                sed -i 's|image: .*${svc}:.*|image: ${ECR_REGISTRY}/${svc}:${IMAGE_TAG}|g' \
+                                    k8s/${svc}/deployment.yaml
+                            """
+                            echo "✅ Updated k8s/${svc}/deployment.yaml → ${IMAGE_TAG}"
+                        }
+
+                        // Git commit & push
+                        sh """
+                            git add k8s/
+                            git diff --staged --quiet || git commit -m "CI: Deploy ${params.SERVICE} → ${IMAGE_TAG}
+
+Build: #${env.BUILD_NUMBER}
+Commit: ${env.GIT_COMMIT}
+Message: ${env.GIT_MSG}
+[skip ci]"
+                            git push origin main
+                        """
+                        echo "✅ Manifest updated — ArgoCD will auto-deploy to EKS!"
+                    }
+                }
+            }
+        }
+
+    }
+
+    // ── Post Actions ──────────────────────────────────────────
+    post {
+        success {
+            echo "🎉 Pipeline SUCCESS! ${params.SERVICE}:${IMAGE_TAG} deployed to EKS via ArgoCD"
+            // Optional Slack notification:
+            // slackSend(channel: '#devops', color: 'good', message: "✅ ${params.SERVICE} deployed: ${IMAGE_TAG}")
+        }
+        failure {
+            echo "❌ Pipeline FAILED for ${params.SERVICE}"
+            emailext(
+                to:      'devops@company.com',
+                subject: "❌ Jenkins Build Failed: ${params.SERVICE} #${env.BUILD_NUMBER}",
+                body:    """
+Build Failed!
+Service  : ${params.SERVICE}
+Tag      : ${IMAGE_TAG}
+Build #  : ${env.BUILD_NUMBER}
+Commit   : ${env.GIT_COMMIT}
+Message  : ${env.GIT_MSG}
+Build URL: ${env.BUILD_URL}
+                """
+            )
+        }
+        always {
+            // Cleanup local docker images
+            script {
+                def services = params.SERVICE == 'all'
+                    ? ['inventory-service','order-service','user-service','notification-service']
+                    : [params.SERVICE]
+                for (svc in services) {
+                    sh "docker rmi ${svc}:${IMAGE_TAG} || true"
+                    sh "docker rmi ${svc}:latest       || true"
+                }
+            }
+            cleanWs()
+        }
+    }
+}
